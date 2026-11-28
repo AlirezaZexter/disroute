@@ -217,6 +217,8 @@ pub struct CandidateHistory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthResult {
+    #[serde(skip)]
+    pub(crate) verified: Option<crate::health::VerifiedEndpoint>,
     pub candidate_id: String,
     pub source_id: String,
     pub source_name: String,
@@ -354,12 +356,12 @@ impl CommunityStore {
         self.snapshot()
     }
 
-    pub fn candidate(&self, id: &str) -> Result<Candidate, String> {
-        self.snapshot()?
+    pub fn candidate(&self, id: &str) -> Result<Option<Candidate>, String> {
+        Ok(self
+            .snapshot()?
             .candidates
             .into_iter()
-            .find(|candidate| candidate.id == id)
-            .ok_or_else(|| "کانفیگ انتخاب‌شده در کش معتبر وجود ندارد.".into())
+            .find(|candidate| candidate.id == id))
     }
 
     pub fn history(&self) -> Result<HashMap<String, CandidateHistory>, String> {
@@ -1005,13 +1007,15 @@ mod tests {
             started.elapsed(),
             candidates.len()
         );
-        let exe = std::env::var_os("DISROUTE_TEST_ENGINE").expect("engine path");
+        let exe = PathBuf::from(std::env::var_os("DISROUTE_TEST_ENGINE").expect("engine path"));
         let root = std::env::temp_dir().join(format!("disroute-live-{}", std::process::id()));
+        let mut control = crate::health::ScanControl::default();
+        let token = control.begin();
         let results = crate::health::scan(
-            candidates,
-            exe.into(),
+            candidates.clone(),
+            exe.clone(),
             root.clone(),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token.clone(),
             HashMap::new(),
         )
         .unwrap();
@@ -1051,6 +1055,13 @@ mod tests {
             }
         }
         eprintln!("Failure categories: {errors:?}");
+        control.remember(&token, &results);
+        let handoff = healthy.iter().take(5).find_map(|result| {
+            let candidate = candidates.iter().find(|c| c.id == result.candidate_id)?;
+            let ip = control.verified_ip(candidate)?;
+            crate::health::verify_live_handoff(candidate, ip, &exe, &root).ok()
+        });
+        eprintln!("Verified Discord gateway through a new engine and local bridge: {handoff:?} ms");
         if root.exists() {
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
             std::fs::remove_dir(root).unwrap();
@@ -1058,6 +1069,10 @@ mod tests {
         assert!(
             !healthy.is_empty(),
             "No working endpoint on this network during this scan"
+        );
+        assert!(
+            handoff.is_some(),
+            "No tested endpoint passed the final bridge check"
         );
     }
 
@@ -1140,6 +1155,40 @@ mod tests {
         other.source_id = "small".into();
         candidates.push(other);
         assert_eq!(interleave_sources(candidates)[1].source_id, "small");
+    }
+
+    #[test]
+    fn recovery_refills_exhausted_backups_but_respects_disconnect_and_cooldown() {
+        let mut candidates = parse_subscription(
+            b"trojan://a@example.org:443\ntrojan://b@example.net:443\ntrojan://c@example.com:443",
+            &source(),
+            3,
+        )
+        .unwrap();
+        for (c, id) in candidates.iter_mut().zip(["active", "cooldown", "backup"]) {
+            c.id = id.into();
+        }
+        let history = HashMap::from([(
+            "cooldown".into(),
+            CandidateHistory {
+                next_retry_at: Some(200),
+                ..Default::default()
+            },
+        )]);
+        let mut plan = crate::FailoverPlan {
+            active_id: Some("active".into()),
+            remaining: vec!["removed".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            plan.next_candidate(candidates.clone(), &history, 100)
+                .unwrap()
+                .id,
+            "backup"
+        );
+        assert!(!plan.remaining.iter().any(|id| id == "cooldown"));
+        plan.clear();
+        assert!(plan.next_candidate(candidates, &history, 100).is_none());
     }
 
     #[test]
@@ -1262,6 +1311,7 @@ mod tests {
     #[test]
     fn ranks_working_and_rotates_equivalent_candidates() {
         let make = |id: &str, working| HealthResult {
+            verified: None,
             candidate_id: id.into(),
             source_id: "s".into(),
             source_name: "s".into(),

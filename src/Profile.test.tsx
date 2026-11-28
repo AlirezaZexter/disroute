@@ -95,10 +95,12 @@ it('recovers from a prerequisite detection error via a read-only retry', async (
   expect(api.installPrerequisites).not.toHaveBeenCalled();
 });
 
-it.each([false, true])('uses fresh cache and only refreshes stale cache (stale=%s)', async (stale) => {
+it.each([[false, 1, false], [true, 1, false], [true, 0, true]] as const)('connects using current sources (stale=%s, fresh=%s, refresh=%s)', async (stale, freshSourceCount, refresh) => {
   vi.mocked(api.loadProfile).mockResolvedValue(null);
   const snapshot = { sources: [{ id: 'test', name: 'test source', location: 'https://example.org/sub', attribution: 'test', kind: 'subscription' as const, enabled: true, refreshIntervalMinutes: 15, timeoutSeconds: 12, redistributionAuthorized: true }], candidates: [{ id: 'a', sourceId: 'test', sourceName: 'test', attribution: 'test', uri: '', protocol: 'vless' }], stale: false, acknowledgedWarning: true, automaticFailover: false };
-  vi.mocked(api.getCommunitySnapshot).mockResolvedValue({ ...snapshot, stale });
+  vi.mocked(api.getCommunitySnapshot)
+    .mockResolvedValueOnce({ ...snapshot, stale: true, freshSourceCount: 0 })
+    .mockResolvedValue({ ...snapshot, stale, freshSourceCount });
   vi.mocked(api.refreshCommunity).mockResolvedValue(snapshot);
   vi.mocked(api.scanCommunity).mockResolvedValue([{ candidateId: 'a', sourceId: 'test', sourceName: 'test', attribution: 'test', protocol: 'vless', working: true, medianLatencyMs: 120, jitterMs: 2, failureRate: 0, udpAvailable: true, label: 'Fast', score: 100 }]);
   vi.mocked(api.connectCommunity).mockResolvedValue({ ...status, status: 'connected' });
@@ -109,7 +111,7 @@ it.each([false, true])('uses fresh cache and only refreshes stale cache (stale=%
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   await waitFor(() => expect(api.connectCommunity).toHaveBeenCalledWith(['a']));
-  if (stale) {
+  if (refresh) {
     expect(vi.mocked(api.refreshCommunity).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(api.scanCommunity).mock.invocationCallOrder[0]);
   } else {
     expect(api.refreshCommunity).not.toHaveBeenCalled();

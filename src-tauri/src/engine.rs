@@ -1,6 +1,6 @@
 use crate::model::{AppStatus, ProxyProfile};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -19,7 +19,7 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 #[derive(Default)]
 pub struct EngineManager {
-    active_profile: Option<ProxyProfile>,
+    active_profile: Option<(ProxyProfile, Option<IpAddr>)>,
     connection_notice: Option<String>,
     voice_proxy: Option<crate::voice_proxy::VoiceProxy>,
     proxifyre: Option<Child>,
@@ -95,19 +95,24 @@ impl EngineManager {
         }
     }
 
-    pub fn start(&mut self, app: &AppHandle, profile: &ProxyProfile) -> Result<AppStatus, String> {
+    pub fn start(
+        &mut self,
+        app: &AppHandle,
+        profile: &ProxyProfile,
+        verified_ip: Option<IpAddr>,
+    ) -> Result<AppStatus, String> {
         let previous = self.active_profile.clone();
-        match self.start_inner(app, profile) {
+        match self.start_inner(app, profile, verified_ip) {
             Ok(status) => {
-                self.active_profile = Some(profile.clone());
+                self.active_profile = Some((profile.clone(), verified_ip));
                 Ok(status)
             }
             Err(error) => {
-                if let Some(previous) = previous {
-                    if previous.config_link != profile.config_link
-                        && self.start_inner(app, &previous).is_ok()
+                if let Some((previous, previous_ip)) = previous {
+                    if (previous.config_link != profile.config_link || previous_ip != verified_ip)
+                        && self.start_inner(app, &previous, previous_ip).is_ok()
                     {
-                        self.active_profile = Some(previous);
+                        self.active_profile = Some((previous, previous_ip));
                         return Err(format!("{error} اتصال قبلی دوباره برقرار شد."));
                     }
                 }
@@ -121,6 +126,7 @@ impl EngineManager {
         &mut self,
         app: &AppHandle,
         profile: &ProxyProfile,
+        verified_ip: Option<IpAddr>,
     ) -> Result<AppStatus, String> {
         if self.proxifyre.is_some() || self.sing_box.is_some() || self.voice_proxy.is_some() {
             self.stop(app)?;
@@ -152,8 +158,11 @@ impl EngineManager {
         self.runtime_dir = Some(engine_dir.clone());
         let proxy_config =
             serde_json::to_string_pretty(&profile.proxifyre_config()).map_err(|e| e.to_string())?;
-        let tunnel_config =
-            serde_json::to_string_pretty(&profile.sing_box_config()?).map_err(|e| e.to_string())?;
+        let config = match verified_ip {
+            Some(ip) => profile.community_config(2081, ip)?,
+            None => profile.sing_box_config()?,
+        };
+        let tunnel_config = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
         // ProxiFyre locates this non-secret routing file beside its executable.
         std::fs::write(proxy_config_path, proxy_config)
             .map_err(|e| format!("ذخیرهٔ تنظیمات ProxiFyre ناموفق بود: {e}"))?;
@@ -166,6 +175,9 @@ impl EngineManager {
             .output()
             .map_err(|e| format!("اعتبارسنجی sing-box اجرا نشد: {e}"))?;
         if !check.status.success() {
+            if verified_ip.is_some() {
+                return Err("موتور اتصال تنظیمات این سرور را نپذیرفت.".into());
+            }
             return Err(format!(
                 "کانفیگ پروکسی پذیرفته نشد: {}",
                 String::from_utf8_lossy(&check.stderr)
@@ -227,7 +239,12 @@ impl EngineManager {
             ));
         }
 
-        let https_warning = match probe_proxy() {
+        let probe = if verified_ip.is_some() {
+            crate::health::active_https_latency().map(|_| None)
+        } else {
+            probe_proxy()
+        };
+        let https_warning = match probe {
             Ok(warning) => warning,
             Err(error) => {
                 self.voice_proxy.take();

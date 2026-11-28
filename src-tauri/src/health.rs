@@ -3,7 +3,7 @@ use crate::engine::hidden_command;
 use crate::model::{validate_endpoint_host, ProxyProfile};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{
@@ -18,9 +18,35 @@ const MAX_SCAN_CANDIDATES: usize = 100;
 const WORKERS: usize = 4;
 const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedEndpoint {
+    ip: IpAddr,
+    config_hash: [u8; 32],
+    checked_at: Instant,
+}
+
+impl VerifiedEndpoint {
+    fn new(candidate: &Candidate, ip: IpAddr) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            ip,
+            config_hash: Sha256::digest(candidate.uri.as_bytes()).into(),
+            checked_at: Instant::now(),
+        }
+    }
+
+    fn current_ip(&self, candidate: &Candidate) -> Option<IpAddr> {
+        use sha2::{Digest, Sha256};
+        let hash: [u8; 32] = Sha256::digest(candidate.uri.as_bytes()).into();
+        (self.checked_at.elapsed() < Duration::from_secs(90) && self.config_hash == hash)
+            .then_some(self.ip)
+    }
+}
+
 #[derive(Default)]
 pub struct ScanControl {
     cancelled: Arc<AtomicBool>,
+    verified: HashMap<String, VerifiedEndpoint>,
 }
 
 impl ScanControl {
@@ -31,6 +57,19 @@ impl ScanControl {
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn remember(&mut self, token: &Arc<AtomicBool>, results: &[HealthResult]) {
+        if Arc::ptr_eq(token, &self.cancelled) && !token.load(Ordering::Relaxed) {
+            self.verified = results
+                .iter()
+                .filter_map(|r| Some((r.candidate_id.clone(), r.verified.clone()?)))
+                .collect();
+        }
+    }
+
+    pub fn verified_ip(&self, candidate: &Candidate) -> Option<IpAddr> {
+        self.verified.get(&candidate.id)?.current_ip(candidate)
     }
 }
 
@@ -44,28 +83,7 @@ pub fn scan(
     if candidates.is_empty() {
         return Err("هیچ کانفیگی برای آزمایش وجود ندارد.".into());
     }
-    let mut candidates = candidates;
-    use std::hash::BuildHasher;
-    let random = std::collections::hash_map::RandomState::new();
-    let now = crate::community::now_secs();
-    candidates.retain(|candidate| {
-        !history
-            .get(&candidate.id)
-            .and_then(|h| h.next_retry_at)
-            .is_some_and(|until| until > now)
-    });
-    candidates.sort_by_key(|candidate| {
-        let h = history.get(&candidate.id);
-        let recent_latency = h
-            .filter(|h| h.tested_at.is_some_and(|t| now.saturating_sub(t) < 86400))
-            .and_then(|h| h.last_latency_ms);
-        (
-            recent_latency.unwrap_or(u64::MAX) / 100,
-            std::cmp::Reverse(history.get(&candidate.id).map(|h| h.successes).unwrap_or(0)),
-            random.hash_one(&candidate.id),
-        )
-    });
-    let candidates = crate::community::interleave_sources(candidates);
+    let candidates = probe_order(candidates, &history, crate::community::now_secs());
     let queue = Arc::new(Mutex::new(VecDeque::from(
         candidates
             .into_iter()
@@ -115,6 +133,47 @@ pub fn scan(
     Ok(rank(values, &history, crate::community::now_secs()))
 }
 
+pub(crate) fn probe_order(
+    mut candidates: Vec<Candidate>,
+    history: &HashMap<String, CandidateHistory>,
+    now: u64,
+) -> Vec<Candidate> {
+    use std::hash::BuildHasher;
+    let random = std::collections::hash_map::RandomState::new();
+    candidates.retain(|candidate| {
+        !history
+            .get(&candidate.id)
+            .and_then(|h| h.next_retry_at)
+            .is_some_and(|until| until > now)
+    });
+    candidates.sort_by_key(|candidate| {
+        let h = history.get(&candidate.id);
+        let recent_latency = h
+            .filter(|h| h.tested_at.is_some_and(|t| now.saturating_sub(t) < 86400))
+            .and_then(|h| h.last_latency_ms);
+        (
+            recent_latency.unwrap_or(u64::MAX) / 100,
+            std::cmp::Reverse(history.get(&candidate.id).map(|h| h.successes).unwrap_or(0)),
+            random.hash_one(&candidate.id),
+        )
+    });
+    // Keep room in the first worker wave for discovery, while actually trying
+    // the network's recent winners before slow or untested sources.
+    let proven_count = candidates
+        .iter()
+        .take(WORKERS - 1)
+        .take_while(|c| {
+            history.get(&c.id).is_some_and(|h| {
+                h.last_latency_ms.is_some_and(|ms| ms <= 1000)
+                    && h.tested_at.is_some_and(|t| now.saturating_sub(t) < 86400)
+            })
+        })
+        .count();
+    let rest = candidates.split_off(proven_count);
+    candidates.extend(crate::community::interleave_sources(rest));
+    candidates
+}
+
 fn test_candidate(
     candidate: Candidate,
     sing_box_exe: &Path,
@@ -137,12 +196,16 @@ fn test_candidate(
         score: 0,
         error: None,
         added_at: candidate.added_at,
+        verified: None,
     };
-    match test_candidate_inner(&candidate, sing_box_exe, runtime_root, cancelled, false) {
-        Ok((samples, failures, udp)) => {
+    match test_candidate_inner(&candidate, sing_box_exe, runtime_root, cancelled) {
+        Ok((samples, failures, udp, ip)) => {
             let successful = samples.len();
             let attempts = successful + failures;
             result.working = successful >= 2;
+            if result.working {
+                result.verified = Some(VerifiedEndpoint::new(&candidate, ip));
+            }
             result.failure_rate = if attempts == 0 {
                 1.0
             } else {
@@ -188,8 +251,7 @@ fn test_candidate_inner(
     sing_box_exe: &Path,
     runtime_root: &Path,
     cancelled: &AtomicBool,
-    allow_private: bool,
-) -> Result<(Vec<u64>, usize, Option<bool>), String> {
+) -> Result<(Vec<u64>, usize, Option<bool>, IpAddr), String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("آزمایش لغو شد.".into());
     }
@@ -197,7 +259,7 @@ fn test_candidate_inner(
         name: candidate.id.clone(),
         config_link: candidate.uri.clone(),
     };
-    let endpoint = profile.endpoint(allow_private)?;
+    let endpoint = profile.endpoint(false)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let address_to_resolve = (endpoint.host.clone(), endpoint.port);
     thread::spawn(move || {
@@ -215,7 +277,7 @@ fn test_candidate_inner(
         return Err("برای سرور هیچ IP معتبری پیدا نشد.".into());
     }
     for address in &addresses {
-        validate_endpoint_host(&address.ip().to_string(), allow_private)?;
+        validate_endpoint_host(&address.ip().to_string(), false)?;
     }
     let reachable = addresses
         .iter()
@@ -226,6 +288,54 @@ fn test_candidate_inner(
         })
         .ok_or("سرور روی پورت اعلام‌شده در دسترس نیست.")?;
 
+    let (port, _process) = start_test_proxy(
+        &profile,
+        reachable.ip(),
+        sing_box_exe,
+        runtime_root,
+        cancelled,
+    )?;
+
+    let mut samples = Vec::new();
+    let mut failures = 0;
+    for _ in 0..SAMPLE_COUNT {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("آزمایش لغو شد.".into());
+        }
+        match https_sample(port) {
+            Ok(value) => samples.push(value),
+            Err(_) => failures += 1,
+        }
+        if samples.is_empty() && failures >= 1 {
+            break;
+        }
+    }
+    let udp = if samples.is_empty() {
+        None
+    } else if candidate.supports_udp == Some(false) {
+        Some(false)
+    } else {
+        Some(test_udp_dns(port).is_ok())
+    };
+    Ok((samples, failures, udp, reachable.ip()))
+}
+
+pub(crate) fn recheck(candidate: &Candidate, exe: &Path, runtime: &Path) -> Result<IpAddr, String> {
+    let checked = test_candidate(candidate.clone(), exe, runtime, &AtomicBool::new(false));
+    checked.verified.map(|endpoint| endpoint.ip).ok_or_else(|| {
+        checked
+            .error
+            .unwrap_or_else(|| "این سرور در بررسی دوباره به دیسکورد وصل نشد.".into())
+    })
+}
+
+fn start_test_proxy(
+    profile: &ProxyProfile,
+    ip: IpAddr,
+    sing_box_exe: &Path,
+    runtime_root: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(u16, TestProcess), String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| "اختصاص پورت آزمایش ناموفق بود.")?;
     let port = listener
@@ -242,8 +352,7 @@ fn test_candidate_inner(
     std::fs::create_dir_all(&dir).map_err(|_| "ساخت پوشهٔ موقت آزمایش ناموفق بود.")?;
     let config_path = dir.join("config.json");
     let mut cleanup = TestProcess { child: None, dir };
-    let mut config = profile.sing_box_config_for_port(port)?;
-    config["outbounds"][0]["server"] = serde_json::json!(reachable.ip().to_string());
+    let config = profile.community_config(port, ip)?;
     let config = serde_json::to_vec(&config).map_err(|_| "ساخت کانفیگ داخلی آزمایش ناموفق بود.")?;
     std::fs::write(&config_path, config).map_err(|_| "نوشتن کانفیگ موقت آزمایش ناموفق بود.")?;
     cleanup.child = Some(
@@ -285,29 +394,28 @@ fn test_candidate_inner(
             .map_err(|_| "نمونهٔ موقت sing-box اجرا نشد.")?,
     );
     wait_for_port(port, &mut cleanup.child, cancelled)?;
+    Ok((port, cleanup))
+}
 
-    let mut samples = Vec::new();
-    let mut failures = 0;
-    for _ in 0..SAMPLE_COUNT {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("آزمایش لغو شد.".into());
-        }
-        match https_sample(port) {
-            Ok(value) => samples.push(value),
-            Err(_) => failures += 1,
-        }
-        if samples.is_empty() && failures >= 1 {
-            break;
-        }
-    }
-    let udp = if samples.is_empty() {
-        None
-    } else if candidate.supports_udp == Some(false) {
-        Some(false)
-    } else {
-        Some(test_udp_dns(port).is_ok())
+#[cfg(test)]
+pub(crate) fn verify_live_handoff(
+    candidate: &Candidate,
+    ip: IpAddr,
+    exe: &Path,
+    root: &Path,
+) -> Result<u64, String> {
+    let profile = ProxyProfile {
+        name: candidate.source_name.clone(),
+        config_link: candidate.uri.clone(),
     };
-    Ok((samples, failures, udp))
+    let (upstream, _engine) = start_test_proxy(&profile, ip, exe, root, &AtomicBool::new(false))?;
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "test listener failed")?;
+    let port = listener.local_addr().map_err(|_| "no test port")?.port();
+    drop(listener);
+    let _bridge =
+        crate::voice_proxy::VoiceProxy::start(port, upstream).map_err(|_| "test bridge failed")?;
+    https_sample(port)
 }
 
 struct TestProcess {
@@ -378,7 +486,25 @@ fn https_sample(port: u16) -> Result<u64, String> {
     if !response.status().is_success() {
         return Err("پاسخ HTTPS معتبر نبود.".into());
     }
+    check_gateway_response(response)?;
     Ok(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn check_gateway_response(body: impl Read) -> Result<(), String> {
+    let error = "دیسکورد نشانی معتبر درگاه اتصال را برنگرداند.";
+    let mut bytes = Vec::new();
+    body.take(2049).read_to_end(&mut bytes).map_err(|_| error)?;
+    if bytes.len() <= 2048 {
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if matches!(
+                json["url"].as_str(),
+                Some("wss://gateway.discord.gg" | "wss://gateway.discord.gg/")
+            ) {
+                return Ok(());
+            }
+        }
+    }
+    Err(error.into())
 }
 
 pub(crate) fn active_https_latency() -> Result<u64, String> {
@@ -472,6 +598,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verified_handoff_binds_address_to_fresh_config_and_preserves_tls_name() {
+        let mut candidate = Candidate {
+            id: "test".into(),
+            source_id: "test".into(),
+            source_name: "test".into(),
+            attribution: "test".into(),
+            uri: "trojan://example@example.org:443?sni=edge.example.org".into(),
+            protocol: "trojan".into(),
+            country: None,
+            supports_udp: None,
+            added_at: None,
+            expires_at: None,
+        };
+        let ip = "203.0.113.7".parse().unwrap();
+        let mut verified = VerifiedEndpoint::new(&candidate, ip);
+        assert_eq!(verified.current_ip(&candidate), Some(ip));
+        let profile = ProxyProfile {
+            name: "test".into(),
+            config_link: candidate.uri.clone(),
+        };
+        for port in [2081, 32543] {
+            let config = profile.community_config(port, ip).unwrap();
+            assert_eq!(config["outbounds"][0]["server"], "203.0.113.7");
+            assert_eq!(
+                config["outbounds"][0]["tls"]["server_name"],
+                "edge.example.org"
+            );
+            assert_eq!(config["inbounds"][0]["set_system_proxy"], false);
+        }
+        assert_eq!(
+            profile.sing_box_config().unwrap()["outbounds"][0]["server"],
+            "example.org"
+        );
+        for invalid in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(profile
+                .community_config(2081, invalid.parse().unwrap())
+                .is_err());
+        }
+        candidate.uri.push_str("#changed");
+        assert_eq!(verified.current_ip(&candidate), None);
+        candidate.uri = profile.config_link;
+        verified.checked_at -= Duration::from_secs(91);
+        assert_eq!(verified.current_ip(&candidate), None);
+    }
+
+    #[test]
+    fn gateway_check_requires_a_bounded_discord_api_response() {
+        assert!(
+            check_gateway_response(br#"{"url":"wss://gateway.discord.gg"}"#.as_slice()).is_ok()
+        );
+        for invalid in [
+            "<html>Blocked</html>".to_string(),
+            r#"{"url":"wss://gateway.discord.gg.example.org"}"#.into(),
+            format!(
+                r#"{{"url":"wss://gateway.discord.gg"}}{}"#,
+                " ".repeat(2049)
+            ),
+        ] {
+            assert!(check_gateway_response(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn early_completion_requires_stable_shortlist_not_one_lucky_probe() {
         let result = HealthResult {
             candidate_id: "test".into(),
@@ -489,6 +678,7 @@ mod tests {
             score: 0,
             error: None,
             added_at: None,
+            verified: None,
         };
         assert!(!shortlist_ready(&[result.clone()], Duration::from_secs(30)));
         assert!(shortlist_ready(

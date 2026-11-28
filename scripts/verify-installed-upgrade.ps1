@@ -10,8 +10,8 @@ $stage = Join-Path $env:RUNNER_TEMP ('disroute-upgrade-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage | Out-Null
 $destination = Join-Path $stage 'installed app'
 $oldInstaller = Join-Path $stage 'previous.exe'
-Invoke-WebRequest 'https://github.com/AlirezaZexter/disroute/releases/download/v0.5.9/DisRoute-0.5.9-windows-x64-setup.exe' -OutFile $oldInstaller -TimeoutSec 120
-if ((Get-FileHash $oldInstaller -Algorithm SHA256).Hash -ne '67A00ED8C49975AC6F35DA96C1B5A69E161DF869D8F790D8816BE6D6714671B9') {
+Invoke-WebRequest 'https://github.com/AlirezaZexter/disroute/releases/download/v0.5.10/DisRoute-0.5.10-windows-x64-setup.exe' -OutFile $oldInstaller -TimeoutSec 120
+if ((Get-FileHash $oldInstaller -Algorithm SHA256).Hash -ne '62CB2372F585FB38F386656973DF00E7D74FFF29964028967FBAA1CB47CDEED5') {
     throw 'Previous public installer failed pinned checksum verification.'
 }
 function Install-Package([string]$Path) {

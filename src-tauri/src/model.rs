@@ -118,6 +118,17 @@ impl ProxyProfile {
             "route": { "final": OUTBOUND_TAG, "auto_detect_interface": true, "rules": rules }
         }))
     }
+
+    pub fn community_config(
+        &self,
+        port: u16,
+        tested_ip: IpAddr,
+    ) -> Result<serde_json::Value, String> {
+        validate_endpoint_host(&tested_ip.to_string(), false)?;
+        let mut config = self.sing_box_config_for_port(port)?;
+        config["outbounds"][0]["server"] = serde_json::json!(tested_ip.to_string());
+        Ok(config)
+    }
 }
 
 fn parse_proxy_link(value: &str) -> Result<serde_json::Value, String> {
@@ -455,7 +466,7 @@ pub fn validate_endpoint_host(host: &str, allow_private: bool) -> Result<(), Str
         return Err("آدرس محلی برای منبع Community پذیرفته نمی‌شود.".into());
     }
     if let Ok(ip) = normalized.parse::<IpAddr>() {
-        let unsafe_ip = match ip {
+        let unsafe_ip = match ip.to_canonical() {
             IpAddr::V4(ip) => {
                 ip.is_private()
                     || ip.is_loopback()

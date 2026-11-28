@@ -4,6 +4,13 @@ Notable changes to DisRoute are recorded here. The project follows Semantic Vers
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-11-28
+
+- Community connections and failover now use the public IP that passed the isolated probe. Verify the Discord gateway response through the active bridge before reporting a successful connection.
+- Reuse recent scan results for matching configurations, try recent local successes early, and keep ranked backups when an endpoint disappears between scanning and activation.
+- Use the latest backend snapshot when connecting. A partially stale cache with fresh sources can be tested immediately.
+- When automatic failover runs out of ranked backups, probe additional eligible candidates from enabled sources using the existing retry cooldown.
+
 ## [0.5.10] - 2026-10-31
 
 ### Fixed

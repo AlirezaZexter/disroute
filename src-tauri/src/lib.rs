@@ -22,13 +22,43 @@ use tauri::{AppHandle, Manager, State};
 #[derive(Default)]
 struct FailoverPlan {
     remaining: Vec<String>,
+    active_id: Option<String>,
     generation: u64,
 }
 
 impl FailoverPlan {
     fn clear(&mut self) {
         self.remaining.clear();
+        self.active_id = None;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn next_candidate(
+        &mut self,
+        candidates: Vec<community::Candidate>,
+        history: &std::collections::HashMap<String, community::CandidateHistory>,
+        now: u64,
+    ) -> Option<community::Candidate> {
+        let active = self.active_id.as_ref()?;
+        let mut eligible = health::probe_order(candidates, history, now);
+        // Keep ranked backups first, skipping entries removed by a source refresh.
+        if let Some((slot, index)) = self.remaining.iter().enumerate().find_map(|(slot, id)| {
+            eligible
+                .iter()
+                .position(|c| c.id == *id)
+                .map(|index| (slot, index))
+        }) {
+            self.remaining.drain(..=slot);
+            return Some(eligible.swap_remove(index));
+        }
+        self.remaining.clear();
+        // The shortlist can contain just one working server. Continue with the
+        // current source pool, with the monitor's existing retry cooldown.
+        eligible.sort_by_key(|c| c.id == *active);
+        let mut batch = eligible.into_iter().take(8);
+        let next = batch.next()?;
+        self.remaining.extend(batch.map(|c| c.id));
+        Some(next)
     }
 }
 
@@ -149,7 +179,7 @@ async fn start_tunnel(
     let status = manager
         .lock()
         .map_err(|_| "engine lock poisoned")?
-        .start(&app, &profile)?;
+        .start(&app, &profile, None)?;
     app.state::<Mutex<Monitor>>()
         .lock()
         .map_err(|_| "monitor lock poisoned")?
@@ -257,8 +287,18 @@ async fn scan_community(
             .0
             .try_lock()
             .map_err(|_| "آماده‌سازی یا اتصال در حال اجراست؛ کمی صبر کنید.")?;
-        let results = health::scan(snapshot.candidates, sing_box, runtime, cancelled, history)?;
+        let results = health::scan(
+            snapshot.candidates,
+            sing_box,
+            runtime,
+            cancelled.clone(),
+            history,
+        )?;
         store.record_scan(&results)?;
+        app.state::<Mutex<ScanControl>>()
+            .lock()
+            .map_err(|_| "scan lock poisoned")?
+            .remember(&cancelled, &results);
         Ok(results)
     })
     .await
@@ -307,15 +347,28 @@ fn connect_community_inner(
     }
     let manager = app.state::<Mutex<EngineManager>>();
     let failover = app.state::<Mutex<FailoverPlan>>();
-    let generation = {
-        let mut plan = failover.lock().map_err(|_| "failover lock poisoned")?;
-        plan.clear();
-        plan.generation
-    };
+    let generation = failover
+        .lock()
+        .map_err(|_| "failover lock poisoned")?
+        .generation;
     let mut last_error = "هیچ اتصال سالمی پیدا نشد.".to_string();
-    let candidate_ids: Vec<String> = candidate_ids.into_iter().take(5).collect();
+    let candidate_ids: Vec<String> = candidate_ids.into_iter().take(100).collect();
+    let mut attempts = 0;
     for (index, id) in candidate_ids.iter().enumerate() {
-        let candidate = store.candidate(&id)?;
+        if attempts >= 5 {
+            break;
+        }
+        if failover
+            .lock()
+            .map_err(|_| "failover lock poisoned")?
+            .generation
+            != generation
+        {
+            return Err("اتصال لغو شد.".into());
+        }
+        let Some(candidate) = store.candidate(id)? else {
+            continue;
+        };
         let history = store.history()?;
         if history
             .get(id)
@@ -324,25 +377,34 @@ fn connect_community_inner(
         {
             continue;
         }
+        attempts += 1;
         let engine_dir = manager
             .lock()
             .map_err(|_| "engine lock poisoned")?
             .engine_dir(&app)?;
-        // A separate temporary proxy must succeed before touching the active engine.
-        let tested = health::scan(
-            vec![candidate.clone()],
-            engine_dir.join("sing-box.exe"),
-            app.path()
-                .app_local_data_dir()
-                .map_err(|e| e.to_string())?
-                .join("community-tests"),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            history,
-        )?;
-        if !tested.iter().any(|result| result.working) {
-            store.record_result(id, false)?;
-            continue;
-        }
+        let recent_ip = app
+            .state::<Mutex<ScanControl>>()
+            .lock()
+            .map_err(|_| "scan lock poisoned")?
+            .verified_ip(&candidate);
+        let ip = match recent_ip {
+            Some(ip) => ip,
+            None => match health::recheck(
+                &candidate,
+                &engine_dir.join("sing-box.exe"),
+                &app.path()
+                    .app_local_data_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("community-tests"),
+            ) {
+                Ok(ip) => ip,
+                Err(error) => {
+                    store.record_result(id, false)?;
+                    last_error = error;
+                    continue;
+                }
+            },
+        };
         let profile = ProxyProfile {
             name: format!("Community · {}", candidate.source_name),
             config_link: candidate.uri,
@@ -354,10 +416,12 @@ fn connect_community_inner(
         match manager
             .lock()
             .map_err(|_| "engine lock poisoned")?
-            .start(&app, &profile)
+            .start(&app, &profile, Some(ip))
         {
             Ok(status) => {
                 let _ = store.record_result(&id, true);
+                plan.clear();
+                plan.active_id = Some(id.clone());
                 plan.remaining = candidate_ids[index + 1..].to_vec();
                 app.state::<Mutex<Monitor>>()
                     .lock()
@@ -463,39 +527,31 @@ pub fn run() {
                 let Ok(store) = community_store(&failover_app) else {
                     continue;
                 };
-                if !store.snapshot().is_ok_and(|snapshot| {
-                    snapshot.automatic_failover && snapshot.acknowledged_warning
-                }) {
+                let Ok(snapshot) = store.snapshot() else {
+                    continue;
+                };
+                if !snapshot.automatic_failover || !snapshot.acknowledged_warning {
                     continue;
                 }
-                if failover_app
-                    .state::<Mutex<FailoverPlan>>()
-                    .lock()
-                    .map(|plan| plan.remaining.is_empty())
-                    .unwrap_or(true)
-                {
+                let Ok(history) = store.history() else {
                     continue;
-                }
+                };
                 let next = failover_app
                     .state::<Mutex<FailoverPlan>>()
                     .lock()
                     .ok()
                     .and_then(|mut plan| {
-                        if plan.remaining.is_empty() {
-                            None
-                        } else {
-                            Some((plan.remaining.remove(0), plan.generation))
-                        }
+                        let candidate = plan.next_candidate(
+                            snapshot.candidates,
+                            &history,
+                            community::now_secs(),
+                        )?;
+                        Some((candidate, plan.generation))
                     });
-                let Some((id, generation)) = next else {
+                let Some((candidate, generation)) = next else {
                     continue;
                 };
-                let Ok(store) = community_store(&failover_app) else {
-                    continue;
-                };
-                let Ok(candidate) = store.candidate(&id) else {
-                    continue;
-                };
+                let id = candidate.id.clone();
                 let engine_dir = match failover_app.state::<Mutex<EngineManager>>().lock() {
                     Ok(manager) => match manager.engine_dir(&failover_app) {
                         Ok(path) => path,
@@ -510,32 +566,26 @@ pub fn run() {
                 if let Ok(mut m) = failover_app.state::<Mutex<Monitor>>().lock() {
                     m.recovering(std::time::Instant::now());
                 }
-                let result = health::scan(
-                    vec![candidate.clone()],
-                    engine_dir.join("sing-box.exe"),
-                    runtime,
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    store.history().unwrap_or_default(),
-                );
-                if result
-                    .as_ref()
-                    .ok()
-                    .and_then(|items| items.first())
-                    .is_some_and(|item| item.working)
+                if let Ok(ip) =
+                    health::recheck(&candidate, &engine_dir.join("sing-box.exe"), &runtime)
                 {
                     // Hold the plan until switching completes; a manual disconnect
                     // invalidates an in-flight preflight before it can reconnect.
                     let plan_state = failover_app.state::<Mutex<FailoverPlan>>();
-                    let Ok(plan) = plan_state.lock() else {
+                    let Ok(mut plan) = plan_state.lock() else {
                         continue;
                     };
                     if plan.generation != generation {
                         continue;
                     }
-                    if !store
-                        .snapshot()
-                        .is_ok_and(|snapshot| snapshot.automatic_failover)
-                    {
+                    if !store.snapshot().is_ok_and(|snapshot| {
+                        snapshot.automatic_failover
+                            && snapshot.acknowledged_warning
+                            && snapshot
+                                .candidates
+                                .iter()
+                                .any(|current| current.id == id && current.uri == candidate.uri)
+                    }) {
                         if let Ok(mut m) = failover_app.state::<Mutex<Monitor>>().lock() {
                             m.recovery_failed();
                         }
@@ -549,10 +599,13 @@ pub fn run() {
                         .state::<Mutex<EngineManager>>()
                         .lock()
                         .ok()
-                        .and_then(|mut manager| manager.start(&failover_app, &profile).ok())
+                        .and_then(|mut manager| {
+                            manager.start(&failover_app, &profile, Some(ip)).ok()
+                        })
                         .is_some()
                     {
                         let _ = store.record_result(&id, true);
+                        plan.active_id = Some(id.clone());
                         if let Ok(mut m) = failover_app.state::<Mutex<Monitor>>().lock() {
                             m.recovered();
                         }

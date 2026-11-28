@@ -294,10 +294,10 @@ export function useDisRouteController() {
     setCommunityError("");
     try {
       setCommunityBusy("refresh");
-      // Background refresh maintains the cache; do not download every source
-      // again on every connect. An empty/stale snapshot still gets a refresh.
-      const snapshot = community.candidates.length && !community.stale
-        ? community : await refreshCommunity();
+      // The background refresh can finish while this view is open.
+      const cached = await getCommunitySnapshot();
+      const snapshot = cached.candidates.length && (!cached.stale || (cached.freshSourceCount ?? 0) > 0)
+        ? cached : await refreshCommunity();
       setCommunity(snapshot);
       if (!snapshot.candidates.length) throw new Error("منابع فعلی کانفیگ قابل‌آزمایشی ندارند. وضعیت منابع را بررسی کنید.");
       setCommunityBusy("scan");
